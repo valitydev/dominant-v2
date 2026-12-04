@@ -158,8 +158,7 @@ to_text_search_query(Query0) ->
     %% character (tabs and newlines included) must become a plain space,
     %% since keywords are later split on the space character only and any
     %% other whitespace embedded in a keyword is a tsquery syntax error.
-    {ok, OnlyWordsRE} = re:compile(~"[^\\p{L}\\p{N}\\-]", [unicode, ucp]),
-    KeywordSuffixFun = fun(KW) -> <<KW/binary, ":*">> end,
+    {ok, OnlyWordsRE} = re:compile(~"[^\\p{L}\\p{N}\\-=]", [unicode, ucp]),
     QueryProcessorFun = fun(QueryPart0, Acc) ->
         QueryPart1 = re:replace(QueryPart0, NoSpecialRE, ~"", [global]),
         QueryPart2 = re:replace(QueryPart1, OnlyWordsRE, ~" ", [global]),
@@ -167,9 +166,10 @@ to_text_search_query(Query0) ->
         case split_and_trim_into_keywords(QueryPart3) of
             [] ->
                 Acc;
+            [K, <<$=>>, V] ->
+                [join_keywords_for_tsquery([K, V], ~" <-> ") | Acc];
             Keywords0 ->
-                Keywords1 = lists:map(KeywordSuffixFun, Keywords0),
-                [binary:join(Keywords1, ~" & ") | Acc]
+                [join_keywords_for_tsquery(Keywords0, ~" & ") | Acc]
         end
     end,
     %% Query1 = genlib_string:to_lower(Query0),
@@ -260,6 +260,10 @@ join_text_list(TextList) ->
 extract_searchable_text_from_term(Term) ->
     TextList = extract_text(Term, []),
     join_text_list(TextList).
+
+-spec join_keywords_for_tsquery([binary()], binary()) -> binary().
+join_keywords_for_tsquery(Keywords, JoinSeq) ->
+    binary:join(lists:map(fun(KW) -> <<KW/binary, ":*">> end, Keywords), JoinSeq).
 
 -spec split_and_trim_into_keywords(binary()) -> [binary()].
 split_and_trim_into_keywords(Bin) ->
@@ -454,9 +458,12 @@ to_text_search_query_test_() ->
             ~"this:* & and:* & that:* | something:* & else:*",
             to_text_search_query(~"this and that; something else")
         ),
+        %% Respect the search phraze operator '<->' (followed by)
+        ?_assertEqual(~"name:* <-> foo:*", to_text_search_query(~"name = foo")),
+        ?_assertEqual(~"name=bar:*", to_text_search_query(~"name=bar")),
         ?_assertEqual(
             ~"weird-request:* & 42:* & special:* & symbols:*",
-            to_text_search_query(~"wEiRd-(rEQuesT)=!%{42[+\\/   spEcIAL@#sym&bols")
+            to_text_search_query(~"wEiRd-(rEQuesT):::!%{42[+\\/   spEcIAL@#sym&bols")
         ),
         %% Tabs, newlines and other whitespace must act as keyword separators,
         %% otherwise they end up embedded in a lexeme and break to_tsquery.

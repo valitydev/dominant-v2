@@ -38,6 +38,7 @@
     checkout_deleted_version_test/1,
     search_updated_object_deduplication_test/1,
     search_prefix_match_test/1,
+    search_by_field_value_test/1,
     search_renamed_object_no_stale_match_test/1,
     search_updated_objects_pagination_test/1
 ]).
@@ -78,6 +79,7 @@ groups() ->
             checkout_deleted_version_test,
             search_updated_object_deduplication_test,
             search_prefix_match_test,
+            search_by_field_value_test,
             search_renamed_object_no_stale_match_test,
             search_updated_objects_pagination_test
         ]}
@@ -1534,6 +1536,34 @@ search_prefix_match_test(Config) ->
     ?assertFound(2, ~"categ", Client),
     [{category, #domain_CategoryObject{ref = #domain_CategoryRef{id = CategoryID}}} | _] = NewObjects,
     ?assertFound(1, integer_to_binary(CategoryID), Client),
+    ok.
+
+search_by_field_value_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    _NewObjects = insert(
+        [
+            {category, #domain_Category{
+                name = ~"foo",
+                description = ~"""
+                bar baz
+                """
+            }},
+            {category, #domain_Category{
+                name = ~"bar",
+                description = ~"""
+                foo baz
+                """
+            }}
+        ],
+        create_author(~"search_by_field_value_test@test", Client),
+        Client
+    ),
+    ?assertFound(2, ~"foo", Client),
+    ?assertFound(1, ~"name = foo", Client),
+    ?assertFound(2, ~"bar", Client),
+    ?assertFound(1, ~"name = bar", Client),
+    ?assertFound(2, ~"baz", Client),
+    ?assertFound(0, ~"name = baz", Client),
     ok.
 
 %% An object that no longer matches the query in its current state must not be
