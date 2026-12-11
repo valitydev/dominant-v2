@@ -31,7 +31,7 @@
  {<<"ctx">>,{pkg,<<"ctx">>,<<"0.6.0">>},2},
  {<<"damsel">>,
   {git,"https://github.com/valitydev/damsel.git",
-       {ref,"524a5201603bb280d11b7ab0ef642877009d8dab"}},
+       {ref,"eb8e30aaf9da5c7c732980e1d265ce2cb6bee83e"}},
   0},
  {<<"epg_connector">>,
   {git,"https://github.com/valitydev/epg_connector.git",
