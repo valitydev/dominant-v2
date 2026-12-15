@@ -640,26 +640,28 @@ commit(Version, Operations, AuthorID) ->
 
                 %% Publish Kafka event after successful transaction
                 ok = publish_commit_event(NewVersion, FinalOperations, AuthorID),
-                {ok, NewVersion, NewObjects, AuthorID}
+                {ok, NewVersion, NewObjects}
             catch
                 Class:ExceptionPattern:Stacktrace ->
                     logger:error(
                         "Class:ExceptionPattern:Stacktrace ~p:~p:~p~n",
                         [Class, ExceptionPattern, Stacktrace]
                     ),
-                    ExceptionPattern
+                    erlang:raise(Class, ExceptionPattern, Stacktrace)
             end
         end
     ),
-    %% NOTE: the fun above catches every exception and returns its payload, so
-    %% it never raises; epgsql therefore always commits and never yields
-    %% `{rollback, _}`. A success yields the `{ok, ...}` 4-tuple and a domain
-    %% error yields `{error, _}`. Any other payload (e.g. a `{badmatch, _}` from
-    %% an unforeseen runtime fault) is a bug and deliberately falls through to a
-    %% `case_clause` here rather than being silently swallowed.
+    %% NOTE: a failed commit raises out of the fun above, so that epgsql rolls the
+    %% transaction back and none of its changes are kept; it then yields
+    %% `{rollback, Reason}`. A domain error is thrown as `{error, _}`. Any other
+    %% reason (e.g. a `{badmatch, _}` from an unforeseen runtime fault) is a bug and
+    %% deliberately falls through to a `case_clause` here rather than being
+    %% silently swallowed. A pool that has no connection yields `{error, _}`.
     case Result of
-        {ok, ResVersion, NewObjects, _AuthorID} ->
+        {ok, ResVersion, NewObjects} ->
             {ok, ResVersion, NewObjects};
+        {rollback, {error, Reason}} ->
+            {error, normalize_commit_error(Reason)};
         {error, Reason} ->
             {error, normalize_commit_error(Reason)}
     end.

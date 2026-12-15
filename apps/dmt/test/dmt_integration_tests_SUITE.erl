@@ -1081,13 +1081,11 @@ delete_referenced_entity_validation_test(Config) ->
         version = Revision4
     }} = dmt_client:commit(Revision3, RemoveProviderOps, AuthorID, Client),
 
-    % Step 5: Now try to remove the proxy again - this should FAIL
-    {exception, #domain_conf_v2_OperationConflict{
-        conflict =
-            {object_not_found, #domain_conf_v2_ObjectNotFoundConflict{
-                object_ref = {proxy, ProxyRef}
-            }}
-    }} = dmt_client:commit(Revision4, RemoveProxyOps, AuthorID, Client).
+    % Step 5: The failed removal was rolled back, so the proxy is still there and,
+    % no longer referenced, can be removed now
+    {ok, #domain_conf_v2_VersionedObject{}} =
+        dmt_client:checkout_object({version, Revision4}, {proxy, ProxyRef}, Client),
+    {ok, #domain_conf_v2_CommitResponse{}} = dmt_client:commit(Revision4, RemoveProxyOps, AuthorID, Client).
 
 %% Test committing an object that references a non-existent entity
 commit_object_with_nonexistent_reference_test(Config) ->
