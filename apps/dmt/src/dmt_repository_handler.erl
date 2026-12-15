@@ -30,7 +30,10 @@ do_handle_function('Commit', {Version, Operations, AuthorID}, _Context, _Options
                 latest_version = LatestVersion
             });
         {error, author_not_found} ->
-            woody_error:raise(business, #domain_conf_v2_AuthorNotFound{})
+            woody_error:raise(business, #domain_conf_v2_AuthorNotFound{});
+        {error, commit_lock_timeout} ->
+            %% Nothing was committed, so the commit is safe to retry
+            woody_error:raise(system, {internal, resource_unavailable, <<"Timed out waiting for other commits">>})
     end;
 do_handle_function('GetLatestVersion', _, _Context, _Options) ->
     %% Fetch the object based on VersionReference and Reference
