@@ -60,7 +60,11 @@
     get_multiple_related_graph_multiple_refs_test/1,
     search_related_graph_basic_test/1,
     search_related_graph_with_type_filter_test/1,
-    remove_referencing_and_referenced_same_commit_success_test/1
+    remove_referencing_and_referenced_same_commit_success_test/1,
+    commit_self_reference_fail_test/1,
+    commit_reference_cycle_fail_test/1,
+    update_into_reference_cycle_fail_test/1,
+    commit_shared_reference_success_test/1
 ]).
 
 -export([
@@ -127,7 +131,11 @@ groups() ->
             get_multiple_related_graph_multiple_refs_test,
             search_related_graph_basic_test,
             search_related_graph_with_type_filter_test,
-            remove_referencing_and_referenced_same_commit_success_test
+            remove_referencing_and_referenced_same_commit_success_test,
+            commit_self_reference_fail_test,
+            commit_reference_cycle_fail_test,
+            update_into_reference_cycle_fail_test,
+            commit_shared_reference_success_test
         ]}
     ].
 
@@ -2305,3 +2313,102 @@ is_sorted_desc([A, B | Rest]) when A >= B ->
     is_sorted_desc([B | Rest]);
 is_sorted_desc(_) ->
     false.
+
+%% Reference cycles
+
+commit_self_reference_fail_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"commit_self_reference_fail_test">>, Client),
+    Ref = {routing_rules, #domain_RoutingRulesetRef{id = 9001}},
+    ?assertEqual(
+        {exception, #domain_conf_v2_OperationInvalid{
+            errors = [{object_reference_cycle, #domain_conf_v2_ObjectReferenceCycle{cycle = [Ref]}}]
+        }},
+        dmt_client:commit(0, [insert_ruleset(Ref, [Ref])], AuthorID, Client)
+    ),
+    assert_not_found(Ref, Client).
+
+commit_reference_cycle_fail_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"commit_reference_cycle_fail_test">>, Client),
+    RefA = {routing_rules, #domain_RoutingRulesetRef{id = 9002}},
+    RefB = {routing_rules, #domain_RoutingRulesetRef{id = 9003}},
+    RefC = {routing_rules, #domain_RoutingRulesetRef{id = 9004}},
+    ?assertEqual(
+        {exception, #domain_conf_v2_OperationInvalid{
+            errors = [{object_reference_cycle, #domain_conf_v2_ObjectReferenceCycle{cycle = [RefA, RefB, RefC]}}]
+        }},
+        dmt_client:commit(
+            0,
+            [insert_ruleset(RefA, [RefB]), insert_ruleset(RefB, [RefC]), insert_ruleset(RefC, [RefA])],
+            AuthorID,
+            Client
+        )
+    ),
+    %% Nothing of the commit is kept
+    lists:foreach(fun(Ref) -> assert_not_found(Ref, Client) end, [RefA, RefB, RefC]).
+
+update_into_reference_cycle_fail_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"update_into_reference_cycle_fail_test">>, Client),
+    RefA = {routing_rules, #domain_RoutingRulesetRef{id = 9005}},
+    RefB = {routing_rules, #domain_RoutingRulesetRef{id = 9006}},
+    {ok, #domain_conf_v2_CommitResponse{version = Version}} =
+        dmt_client:commit(0, [insert_ruleset(RefB, []), insert_ruleset(RefA, [RefB])], AuthorID, Client),
+    {routing_rules, #domain_RoutingRulesetRef{} = B} = RefB,
+    UpdateB =
+        {update, #domain_conf_v2_UpdateOp{
+            object = {routing_rules, #domain_RoutingRulesObject{ref = B, data = ruleset(RefB, [RefA])}}
+        }},
+    ?assertEqual(
+        {exception, #domain_conf_v2_OperationInvalid{
+            errors = [{object_reference_cycle, #domain_conf_v2_ObjectReferenceCycle{cycle = [RefB, RefA]}}]
+        }},
+        dmt_client:commit(Version, [UpdateB], AuthorID, Client)
+    ),
+    %% The update is not kept
+    {ok, #domain_conf_v2_VersionedObject{
+        info = #domain_conf_v2_VersionedObjectInfo{version = Version},
+        object = {routing_rules, #domain_RoutingRulesObject{data = #domain_RoutingRuleset{entries = []}}}
+    }} = dmt_client:checkout_object({head, #domain_conf_v2_Head{}}, RefB, Client).
+
+commit_shared_reference_success_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"commit_shared_reference_success_test">>, Client),
+    %% Two paths from Top to Bottom are not a cycle
+    Top = {routing_rules, #domain_RoutingRulesetRef{id = 9007}},
+    Left = {routing_rules, #domain_RoutingRulesetRef{id = 9008}},
+    Right = {routing_rules, #domain_RoutingRulesetRef{id = 9009}},
+    Bottom = {routing_rules, #domain_RoutingRulesetRef{id = 9010}},
+    {ok, #domain_conf_v2_CommitResponse{}} = dmt_client:commit(
+        0,
+        [
+            insert_ruleset(Bottom, []),
+            insert_ruleset(Left, [Bottom]),
+            insert_ruleset(Right, [Bottom]),
+            insert_ruleset(Top, [Left, Right, Bottom])
+        ],
+        AuthorID,
+        Client
+    ).
+
+insert_ruleset({routing_rules, _} = Ref, Targets) ->
+    {insert, #domain_conf_v2_InsertOp{
+        object = {routing_rules, ruleset(Ref, Targets)},
+        force_ref = Ref
+    }}.
+
+ruleset({routing_rules, #domain_RoutingRulesetRef{id = ID}}, Targets) ->
+    #domain_RoutingRuleset{
+        name = integer_to_binary(ID),
+        entries = [
+            #domain_RoutingEntry{allowed = {constant, true}, target = {ruleset, TargetRef}}
+         || {routing_rules, TargetRef} <- Targets
+        ]
+    }.
+
+assert_not_found(Ref, Client) ->
+    ?assertMatch(
+        {exception, #domain_conf_v2_ObjectNotFound{}},
+        dmt_client:checkout_object({head, #domain_conf_v2_Head{}}, Ref, Client)
+    ).

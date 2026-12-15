@@ -637,6 +637,7 @@ commit(Version, Operations, AuthorID) ->
                 ok = validate_no_references_to_entities(
                     Worker, RemovedObjectsReferences, NewVersion
                 ),
+                ok = validate_no_reference_cycles(Worker, RelationsChanges, NewVersion),
 
                 %% Publish Kafka event after successful transaction
                 ok = publish_commit_event(NewVersion, FinalOperations, AuthorID),
@@ -716,6 +717,19 @@ validate_no_references_to_entity(Worker, Ref, Version) ->
         {ok, ReferencedBy} when length(ReferencedBy) > 0 ->
             % TODO REPLACE WITH ERROR THAT INDICATES REMOVAL ATTEMPT
             throw({error, {invalid, {objects_not_exist, [{Ref, ReferencedBy}]}}})
+    end.
+
+-spec validate_no_reference_cycles(dmt_database:worker(), relations_changes(), dmt_object:version()) ->
+    ok | no_return().
+validate_no_reference_cycles(Worker, RelationsChanges, Version) ->
+    Origins = [Ref || Ref := References <- RelationsChanges, References =/= []],
+    case dmt_reference_cycles:find(Worker, Origins, Version) of
+        {ok, []} ->
+            ok;
+        {ok, Cycles} ->
+            throw({error, {invalid, {object_reference_cycles, Cycles}}});
+        {error, Reason} ->
+            throw({error, Reason})
     end.
 
 -spec validate_latest_version(dmt_database:worker(), dmt_object:version(), object_ref()) -> ok | no_return().
