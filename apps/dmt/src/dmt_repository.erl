@@ -5,6 +5,7 @@
 %% API
 
 -export([commit/3]).
+-export([commit_lock_key/0]).
 -export([get_object/3]).
 -export([get_object_with_references/3]).
 -export([get_objects/3]).
@@ -52,6 +53,7 @@
     | {object_update_too_old, {object_ref(), dmt_object:version()}}
     | author_not_found
     | version_not_found
+    | commit_lock_timeout
     | binary()
     | dmt_database:db_error().
 -type commit_acc() :: {
@@ -629,6 +631,7 @@ commit(Version, Operations, AuthorID) ->
         default_pool,
         fun(Worker) ->
             try
+                ok = take_commit_lock(Worker),
                 ok = validate_author_exists(Worker, AuthorID),
                 NewVersion = get_new_version(Worker, AuthorID),
                 {RelationsChanges, FinalOperations, NewObjects, RemovedObjectsReferences} =
@@ -637,31 +640,72 @@ commit(Version, Operations, AuthorID) ->
                 ok = validate_no_references_to_entities(
                     Worker, RemovedObjectsReferences, NewVersion
                 ),
+                ok = validate_no_reference_cycles(Worker, RelationsChanges, NewVersion),
 
                 %% Publish Kafka event after successful transaction
                 ok = publish_commit_event(NewVersion, FinalOperations, AuthorID),
-                {ok, NewVersion, NewObjects, AuthorID}
+                {ok, NewVersion, NewObjects}
             catch
                 Class:ExceptionPattern:Stacktrace ->
                     logger:error(
                         "Class:ExceptionPattern:Stacktrace ~p:~p:~p~n",
                         [Class, ExceptionPattern, Stacktrace]
                     ),
-                    ExceptionPattern
+                    erlang:raise(Class, ExceptionPattern, Stacktrace)
             end
         end
     ),
-    %% NOTE: the fun above catches every exception and returns its payload, so
-    %% it never raises; epgsql therefore always commits and never yields
-    %% `{rollback, _}`. A success yields the `{ok, ...}` 4-tuple and a domain
-    %% error yields `{error, _}`. Any other payload (e.g. a `{badmatch, _}` from
-    %% an unforeseen runtime fault) is a bug and deliberately falls through to a
-    %% `case_clause` here rather than being silently swallowed.
+    %% NOTE: a failed commit raises out of the fun above, so that epgsql rolls the
+    %% transaction back and none of its changes are kept; it then yields
+    %% `{rollback, Reason}`. A domain error is thrown as `{error, _}`. Any other
+    %% reason (e.g. a `{badmatch, _}` from an unforeseen runtime fault) is a bug and
+    %% deliberately falls through to a `case_clause` here rather than being
+    %% silently swallowed. A pool that has no connection yields `{error, _}`.
     case Result of
-        {ok, ResVersion, NewObjects, _AuthorID} ->
+        {ok, ResVersion, NewObjects} ->
             {ok, ResVersion, NewObjects};
+        {rollback, {error, Reason}} ->
+            {error, normalize_commit_error(Reason)};
         {error, Reason} ->
             {error, normalize_commit_error(Reason)}
+    end.
+
+%% Commits are run one at a time: under READ COMMITTED two concurrent commits
+%% cannot see each other's changes, so each could pass the reference checks
+%% while together they break them, e.g. both halves of a reference cycle.
+%% The lock is held until the transaction ends.
+%%
+%% Since one stuck commit now holds up all others, a commit waits for the lock
+%% no longer than `commit_lock_timeout`, and Postgres ends a commit whose client
+%% has gone quiet mid-transaction (e.g. the node is gone without closing its
+%% connection) after `commit_idle_timeout`. Both apply to this transaction only.
+-define(COMMIT_LOCK_KEY, 16#646d745f636f6d6d).
+-define(DEFAULT_COMMIT_LOCK_TIMEOUT, timer:seconds(30)).
+-define(DEFAULT_COMMIT_IDLE_TIMEOUT, timer:seconds(60)).
+
+-spec commit_lock_key() -> integer().
+commit_lock_key() ->
+    ?COMMIT_LOCK_KEY.
+
+-spec take_commit_lock(dmt_database:worker()) -> ok.
+take_commit_lock(Worker) ->
+    LockTimeout = application:get_env(dmt, commit_lock_timeout, ?DEFAULT_COMMIT_LOCK_TIMEOUT),
+    IdleTimeout = application:get_env(dmt, commit_idle_timeout, ?DEFAULT_COMMIT_IDLE_TIMEOUT),
+    ok = query_ok(
+        Worker,
+        "SELECT set_config('lock_timeout', $1, true), "
+        "set_config('idle_in_transaction_session_timeout', $2, true)",
+        [integer_to_binary(LockTimeout), integer_to_binary(IdleTimeout)]
+    ),
+    query_ok(Worker, "SELECT pg_advisory_xact_lock($1)", [?COMMIT_LOCK_KEY]).
+
+-spec query_ok(dmt_database:worker(), string(), [term()]) -> ok.
+query_ok(Worker, Query, Params) ->
+    case epg_pool:query(Worker, Query, Params) of
+        {ok, _Columns, _Rows} ->
+            ok;
+        {error, Reason} ->
+            throw({error, Reason})
     end.
 
 %% Map a raw thrown payload (see the `throw({error, _})` sites in this module)
@@ -672,6 +716,9 @@ normalize_commit_error({error, error, _, conflict_detected, Msg, _}) when is_bin
     %% epgsql surfaces a unique-constraint / serialization conflict as an
     %% `#error{}` record whose codename is `conflict_detected`.
     {conflict, Msg};
+normalize_commit_error({error, error, _, lock_not_available, _, _}) ->
+    %% Waited for a lock, normally the commit lock, longer than `commit_lock_timeout`.
+    commit_lock_timeout;
 normalize_commit_error({operation_error, {conflict, _}} = OpError) ->
     OpError;
 normalize_commit_error({operation_error, {invalid, _}} = OpError) ->
@@ -714,6 +761,19 @@ validate_no_references_to_entity(Worker, Ref, Version) ->
         {ok, ReferencedBy} when length(ReferencedBy) > 0 ->
             % TODO REPLACE WITH ERROR THAT INDICATES REMOVAL ATTEMPT
             throw({error, {invalid, {objects_not_exist, [{Ref, ReferencedBy}]}}})
+    end.
+
+-spec validate_no_reference_cycles(dmt_database:worker(), relations_changes(), dmt_object:version()) ->
+    ok | no_return().
+validate_no_reference_cycles(Worker, RelationsChanges, Version) ->
+    Origins = [Ref || Ref := References <- RelationsChanges, References =/= []],
+    case dmt_reference_cycles:find(Worker, Origins, Version) of
+        {ok, []} ->
+            ok;
+        {ok, Cycles} ->
+            throw({error, {invalid, {object_reference_cycles, Cycles}}});
+        {error, Reason} ->
+            throw({error, Reason})
     end.
 
 -spec validate_latest_version(dmt_database:worker(), dmt_object:version(), object_ref()) -> ok | no_return().

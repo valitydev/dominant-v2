@@ -60,7 +60,13 @@
     get_multiple_related_graph_multiple_refs_test/1,
     search_related_graph_basic_test/1,
     search_related_graph_with_type_filter_test/1,
-    remove_referencing_and_referenced_same_commit_success_test/1
+    remove_referencing_and_referenced_same_commit_success_test/1,
+    commit_self_reference_fail_test/1,
+    commit_reference_cycle_fail_test/1,
+    update_into_reference_cycle_fail_test/1,
+    commit_shared_reference_success_test/1,
+    concurrent_reference_cycle_halves_fail_test/1,
+    commit_lock_wait_timeout_test/1
 ]).
 
 -export([
@@ -127,7 +133,13 @@ groups() ->
             get_multiple_related_graph_multiple_refs_test,
             search_related_graph_basic_test,
             search_related_graph_with_type_filter_test,
-            remove_referencing_and_referenced_same_commit_success_test
+            remove_referencing_and_referenced_same_commit_success_test,
+            commit_self_reference_fail_test,
+            commit_reference_cycle_fail_test,
+            update_into_reference_cycle_fail_test,
+            commit_shared_reference_success_test,
+            concurrent_reference_cycle_halves_fail_test,
+            commit_lock_wait_timeout_test
         ]}
     ].
 
@@ -1081,13 +1093,11 @@ delete_referenced_entity_validation_test(Config) ->
         version = Revision4
     }} = dmt_client:commit(Revision3, RemoveProviderOps, AuthorID, Client),
 
-    % Step 5: Now try to remove the proxy again - this should FAIL
-    {exception, #domain_conf_v2_OperationConflict{
-        conflict =
-            {object_not_found, #domain_conf_v2_ObjectNotFoundConflict{
-                object_ref = {proxy, ProxyRef}
-            }}
-    }} = dmt_client:commit(Revision4, RemoveProxyOps, AuthorID, Client).
+    % Step 5: The failed removal was rolled back, so the proxy is still there and,
+    % no longer referenced, can be removed now
+    {ok, #domain_conf_v2_VersionedObject{}} =
+        dmt_client:checkout_object({version, Revision4}, {proxy, ProxyRef}, Client),
+    {ok, #domain_conf_v2_CommitResponse{}} = dmt_client:commit(Revision4, RemoveProxyOps, AuthorID, Client).
 
 %% Test committing an object that references a non-existent entity
 commit_object_with_nonexistent_reference_test(Config) ->
@@ -2307,3 +2317,179 @@ is_sorted_desc([A, B | Rest]) when A >= B ->
     is_sorted_desc([B | Rest]);
 is_sorted_desc(_) ->
     false.
+
+%% Reference cycles
+
+commit_self_reference_fail_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"commit_self_reference_fail_test">>, Client),
+    Ref = {routing_rules, #domain_RoutingRulesetRef{id = 9001}},
+    ?assertEqual(
+        {exception, #domain_conf_v2_OperationInvalid{
+            errors = [{object_reference_cycle, #domain_conf_v2_ObjectReferenceCycle{cycle = [Ref]}}]
+        }},
+        dmt_client:commit(0, [insert_ruleset(Ref, [Ref])], AuthorID, Client)
+    ),
+    assert_not_found(Ref, Client).
+
+commit_reference_cycle_fail_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"commit_reference_cycle_fail_test">>, Client),
+    RefA = {routing_rules, #domain_RoutingRulesetRef{id = 9002}},
+    RefB = {routing_rules, #domain_RoutingRulesetRef{id = 9003}},
+    RefC = {routing_rules, #domain_RoutingRulesetRef{id = 9004}},
+    ?assertEqual(
+        {exception, #domain_conf_v2_OperationInvalid{
+            errors = [{object_reference_cycle, #domain_conf_v2_ObjectReferenceCycle{cycle = [RefA, RefB, RefC]}}]
+        }},
+        dmt_client:commit(
+            0,
+            [insert_ruleset(RefA, [RefB]), insert_ruleset(RefB, [RefC]), insert_ruleset(RefC, [RefA])],
+            AuthorID,
+            Client
+        )
+    ),
+    %% Nothing of the commit is kept
+    lists:foreach(fun(Ref) -> assert_not_found(Ref, Client) end, [RefA, RefB, RefC]).
+
+update_into_reference_cycle_fail_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"update_into_reference_cycle_fail_test">>, Client),
+    RefA = {routing_rules, #domain_RoutingRulesetRef{id = 9005}},
+    RefB = {routing_rules, #domain_RoutingRulesetRef{id = 9006}},
+    {ok, #domain_conf_v2_CommitResponse{version = Version}} =
+        dmt_client:commit(0, [insert_ruleset(RefB, []), insert_ruleset(RefA, [RefB])], AuthorID, Client),
+    {routing_rules, #domain_RoutingRulesetRef{} = B} = RefB,
+    UpdateB =
+        {update, #domain_conf_v2_UpdateOp{
+            object = {routing_rules, #domain_RoutingRulesObject{ref = B, data = ruleset(RefB, [RefA])}}
+        }},
+    ?assertEqual(
+        {exception, #domain_conf_v2_OperationInvalid{
+            errors = [{object_reference_cycle, #domain_conf_v2_ObjectReferenceCycle{cycle = [RefB, RefA]}}]
+        }},
+        dmt_client:commit(Version, [UpdateB], AuthorID, Client)
+    ),
+    %% The update is not kept
+    {ok, #domain_conf_v2_VersionedObject{
+        info = #domain_conf_v2_VersionedObjectInfo{version = Version},
+        object = {routing_rules, #domain_RoutingRulesObject{data = #domain_RoutingRuleset{entries = []}}}
+    }} = dmt_client:checkout_object({head, #domain_conf_v2_Head{}}, RefB, Client).
+
+commit_shared_reference_success_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"commit_shared_reference_success_test">>, Client),
+    %% Two paths from Top to Bottom are not a cycle
+    Top = {routing_rules, #domain_RoutingRulesetRef{id = 9007}},
+    Left = {routing_rules, #domain_RoutingRulesetRef{id = 9008}},
+    Right = {routing_rules, #domain_RoutingRulesetRef{id = 9009}},
+    Bottom = {routing_rules, #domain_RoutingRulesetRef{id = 9010}},
+    {ok, #domain_conf_v2_CommitResponse{}} = dmt_client:commit(
+        0,
+        [
+            insert_ruleset(Bottom, []),
+            insert_ruleset(Left, [Bottom]),
+            insert_ruleset(Right, [Bottom]),
+            insert_ruleset(Top, [Left, Right, Bottom])
+        ],
+        AuthorID,
+        Client
+    ).
+
+concurrent_reference_cycle_halves_fail_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"concurrent_reference_cycle_halves_fail_test">>, Client),
+    RefA = {routing_rules, #domain_RoutingRulesetRef{id = 9011}},
+    RefB = {routing_rules, #domain_RoutingRulesetRef{id = 9012}},
+    {ok, #domain_conf_v2_CommitResponse{version = Version}} =
+        dmt_client:commit(0, [insert_ruleset(RefA, []), insert_ruleset(RefB, [])], AuthorID, Client),
+    Self = self(),
+    Commit = fun(Name, Ref, Target) ->
+        spawn_link(fun() ->
+            Self ! {Name, dmt_client:commit(Version, [update_ruleset(Ref, [Target])], AuthorID, Client)}
+        end)
+    end,
+    %% Each commit alone adds half of the cycle A -> B -> A. Holding the commit
+    %% lock makes both of them start before either one finishes.
+    ok = epg_pool:transaction(default_pool, fun(Worker) ->
+        {ok, _, _} = epg_pool:query(
+            Worker, "SELECT pg_advisory_xact_lock($1)", [dmt_repository:commit_lock_key()]
+        ),
+        _ = Commit(a, RefA, RefB),
+        _ = Commit(b, RefB, RefA),
+        receive
+            {Name, Early} when Name =:= a; Name =:= b -> error({commit_not_waiting_for_lock, Name, Early})
+        after 1000 -> ok
+        end
+    end),
+    ResultA =
+        receive
+            {a, RA} -> RA
+        after 10000 -> error(commit_a_timeout)
+        end,
+    ResultB =
+        receive
+            {b, RB} -> RB
+        after 10000 -> error(commit_b_timeout)
+        end,
+    case {ResultA, ResultB} of
+        {{ok, #domain_conf_v2_CommitResponse{}}, _} ->
+            ?assertEqual(cycle_exception([RefB, RefA]), ResultB);
+        {_, {ok, #domain_conf_v2_CommitResponse{}}} ->
+            ?assertEqual(cycle_exception([RefA, RefB]), ResultA)
+    end.
+
+commit_lock_wait_timeout_test(Config) ->
+    Client = dmt_ct_helper:cfg(client, Config),
+    AuthorID = create_author(<<"commit_lock_wait_timeout_test">>, Client),
+    Ref = {routing_rules, #domain_RoutingRulesetRef{id = 9013}},
+    ok = application:set_env(dmt, commit_lock_timeout, 500),
+    try
+        %% Another commit holds the lock for longer than the commit may wait
+        ok = epg_pool:transaction(default_pool, fun(Worker) ->
+            {ok, _, _} = epg_pool:query(
+                Worker, "SELECT pg_advisory_xact_lock($1)", [dmt_repository:commit_lock_key()]
+            ),
+            ?assertMatch(
+                {error, {{woody_error, {external, resource_unavailable, _}}, _}},
+                dmt_client:commit(0, [insert_ruleset(Ref, [])], AuthorID, Client)
+            )
+        end)
+    after
+        ok = application:unset_env(dmt, commit_lock_timeout)
+    end,
+    assert_not_found(Ref, Client),
+    %% Once the lock is free the same commit goes through
+    {ok, #domain_conf_v2_CommitResponse{}} =
+        dmt_client:commit(0, [insert_ruleset(Ref, [])], AuthorID, Client).
+
+cycle_exception(Cycle) ->
+    {exception, #domain_conf_v2_OperationInvalid{
+        errors = [{object_reference_cycle, #domain_conf_v2_ObjectReferenceCycle{cycle = Cycle}}]
+    }}.
+
+update_ruleset({routing_rules, Ref} = FullRef, Targets) ->
+    {update, #domain_conf_v2_UpdateOp{
+        object = {routing_rules, #domain_RoutingRulesObject{ref = Ref, data = ruleset(FullRef, Targets)}}
+    }}.
+
+insert_ruleset({routing_rules, _} = Ref, Targets) ->
+    {insert, #domain_conf_v2_InsertOp{
+        object = {routing_rules, ruleset(Ref, Targets)},
+        force_ref = Ref
+    }}.
+
+ruleset({routing_rules, #domain_RoutingRulesetRef{id = ID}}, Targets) ->
+    #domain_RoutingRuleset{
+        name = integer_to_binary(ID),
+        entries = [
+            #domain_RoutingEntry{allowed = {constant, true}, target = {ruleset, TargetRef}}
+         || {routing_rules, TargetRef} <- Targets
+        ]
+    }.
+
+assert_not_found(Ref, Client) ->
+    ?assertMatch(
+        {exception, #domain_conf_v2_ObjectNotFound{}},
+        dmt_client:checkout_object({head, #domain_conf_v2_Head{}}, Ref, Client)
+    ).
